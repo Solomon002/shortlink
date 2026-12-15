@@ -13,13 +13,22 @@ import (
 
 const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
+// link is one short link and how many times it has been followed.
+type link struct {
+	Code   string
+	Target string
+	Clicks int64
+}
+
 // linkStore saves short links. The app keeps them in memory when no database
 // is configured, and in Postgres otherwise.
 type linkStore interface {
 	// add saves target under a new random code and returns the code.
 	add(ctx context.Context, target string) (string, error)
-	// get returns the address saved under code, and whether it exists.
-	get(ctx context.Context, code string) (string, bool, error)
+	// visit counts one click on code and returns the address it points to.
+	visit(ctx context.Context, code string) (string, bool, error)
+	// stats returns a link and its click count, without counting a click.
+	stats(ctx context.Context, code string) (link, bool, error)
 }
 
 func randomCode(n int) string {
@@ -33,11 +42,11 @@ func randomCode(n int) string {
 // memoryStore forgets everything when the app restarts.
 type memoryStore struct {
 	mu    sync.Mutex
-	links map[string]string
+	links map[string]*link
 }
 
 func newMemoryStore() *memoryStore {
-	return &memoryStore{links: map[string]string{}}
+	return &memoryStore{links: map[string]*link{}}
 }
 
 func (s *memoryStore) add(_ context.Context, target string) (string, error) {
@@ -47,18 +56,33 @@ func (s *memoryStore) add(_ context.Context, target string) (string, error) {
 	for {
 		code := randomCode(6)
 		if _, taken := s.links[code]; !taken {
-			s.links[code] = target
+			s.links[code] = &link{Code: code, Target: target}
 			return code, nil
 		}
 	}
 }
 
-func (s *memoryStore) get(_ context.Context, code string) (string, bool, error) {
+func (s *memoryStore) visit(_ context.Context, code string) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	target, ok := s.links[code]
-	return target, ok, nil
+	l, ok := s.links[code]
+	if !ok {
+		return "", false, nil
+	}
+	l.Clicks++
+	return l.Target, true, nil
+}
+
+func (s *memoryStore) stats(_ context.Context, code string) (link, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	l, ok := s.links[code]
+	if !ok {
+		return link{}, false, nil
+	}
+	return *l, true, nil
 }
 
 // postgresStore keeps links in a Postgres table, so they survive restarts.
@@ -86,6 +110,13 @@ func newPostgresStore(ctx context.Context, databaseURL string) (*postgresStore, 
 		pool.Close()
 		return nil, fmt.Errorf("create the links table: %w", err)
 	}
+
+	// The table from step 4 has no click counter yet, so add the column.
+	_, err = pool.Exec(ctx, `ALTER TABLE links ADD COLUMN IF NOT EXISTS clicks bigint NOT NULL DEFAULT 0`)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("add the clicks column: %w", err)
+	}
 	return &postgresStore{pool: pool}, nil
 }
 
@@ -107,14 +138,30 @@ func (s *postgresStore) add(ctx context.Context, target string) (string, error) 
 	return "", errors.New("could not find a free code")
 }
 
-func (s *postgresStore) get(ctx context.Context, code string) (string, bool, error) {
+func (s *postgresStore) visit(ctx context.Context, code string) (string, bool, error) {
+	// One statement adds the click and reads the address, so two visitors at
+	// the same moment are both counted.
 	var target string
-	err := s.pool.QueryRow(ctx, `SELECT target FROM links WHERE code = $1`, code).Scan(&target)
+	err := s.pool.QueryRow(ctx,
+		`UPDATE links SET clicks = clicks + 1 WHERE code = $1 RETURNING target`, code).Scan(&target)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("look up link: %w", err)
+		return "", false, fmt.Errorf("count click: %w", err)
 	}
 	return target, true, nil
+}
+
+func (s *postgresStore) stats(ctx context.Context, code string) (link, bool, error) {
+	var l link
+	err := s.pool.QueryRow(ctx,
+		`SELECT code, target, clicks FROM links WHERE code = $1`, code).Scan(&l.Code, &l.Target, &l.Clicks)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return link{}, false, nil
+	}
+	if err != nil {
+		return link{}, false, fmt.Errorf("look up link: %w", err)
+	}
+	return l, true, nil
 }

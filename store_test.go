@@ -14,11 +14,17 @@ func TestMemoryStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err := s.get(ctx, code)
-	if err != nil || !ok || got != "https://example.com" {
-		t.Fatalf("get: got %q, %v, %v", got, ok, err)
+	for range 3 {
+		got, ok, err := s.visit(ctx, code)
+		if err != nil || !ok || got != "https://example.com" {
+			t.Fatalf("visit: got %q, %v, %v", got, ok, err)
+		}
 	}
-	if _, ok, _ := s.get(ctx, "nope00"); ok {
+	l, ok, err := s.stats(ctx, code)
+	if err != nil || !ok || l.Clicks != 3 {
+		t.Fatalf("stats: got %+v, %v, %v", l, ok, err)
+	}
+	if _, ok, _ := s.visit(ctx, "nope00"); ok {
 		t.Fatal("an unknown code should not be found")
 	}
 }
@@ -46,11 +52,17 @@ func TestPostgresStore(t *testing.T) {
 		_, _ = s.pool.Exec(ctx, `DELETE FROM links WHERE code = $1`, code)
 	})
 
-	got, ok, err := s.get(ctx, code)
-	if err != nil || !ok || got != "https://example.com/postgres-test" {
-		t.Fatalf("get: got %q, %v, %v", got, ok, err)
+	for range 2 {
+		got, ok, err := s.visit(ctx, code)
+		if err != nil || !ok || got != "https://example.com/postgres-test" {
+			t.Fatalf("visit: got %q, %v, %v", got, ok, err)
+		}
 	}
-	if _, ok, err := s.get(ctx, "nope00"); err != nil || ok {
+	l, ok, err := s.stats(ctx, code)
+	if err != nil || !ok || l.Clicks != 2 {
+		t.Fatalf("stats: got %+v, %v, %v", l, ok, err)
+	}
+	if _, ok, err := s.visit(ctx, "nope00"); err != nil || ok {
 		t.Fatalf("an unknown code should be missing without an error: %v, %v", ok, err)
 	}
 }
