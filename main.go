@@ -1,60 +1,17 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
-	"sync"
+	"time"
 )
 
-const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-
-// store keeps every short code and the address it points to.
-type store struct {
-	mu    sync.Mutex
-	links map[string]string
-}
-
-func newStore() *store {
-	return &store{links: map[string]string{}}
-}
-
-// add saves target under a new random code and returns the code.
-func (s *store) add(target string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for {
-		code := randomCode(6)
-		if _, taken := s.links[code]; !taken {
-			s.links[code] = target
-			return code
-		}
-	}
-}
-
-// get returns the address saved under code, and whether it exists.
-func (s *store) get(code string) (string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	target, ok := s.links[code]
-	return target, ok
-}
-
-func randomCode(n int) string {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = alphabet[rand.IntN(len(alphabet))]
-	}
-	return string(b)
-}
-
 type server struct {
-	links *store
+	links linkStore
 }
 
 func (s *server) routes() http.Handler {
@@ -71,7 +28,21 @@ func main() {
 		port = "8080"
 	}
 
-	s := &server{links: newStore()}
+	var links linkStore = newMemoryStore()
+	if databaseURL := os.Getenv("DATABASE_URL"); databaseURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		store, err := newPostgresStore(ctx, databaseURL)
+		cancel()
+		if err != nil {
+			log.Fatal(err)
+		}
+		links = store
+		log.Println("saving links in Postgres")
+	} else {
+		log.Println("DATABASE_URL is not set: keeping links in memory")
+	}
+
+	s := &server{links: links}
 
 	log.Println("listening on port " + port)
 	log.Fatal(http.ListenAndServe(":"+port, s.routes()))
@@ -90,12 +61,22 @@ func (s *server) shorten(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	code := s.links.add(target)
+	code, err := s.links.add(r.Context(), target)
+	if err != nil {
+		log.Println("shorten:", err)
+		http.Error(w, "something went wrong, try again", http.StatusInternalServerError)
+		return
+	}
 	fmt.Fprintf(w, "/%s\n", code)
 }
 
 func (s *server) redirect(w http.ResponseWriter, r *http.Request) {
-	target, ok := s.links.get(r.PathValue("code"))
+	target, ok, err := s.links.get(r.Context(), r.PathValue("code"))
+	if err != nil {
+		log.Println("redirect:", err)
+		http.Error(w, "something went wrong, try again", http.StatusInternalServerError)
+		return
+	}
 	if !ok {
 		http.NotFound(w, r)
 		return
